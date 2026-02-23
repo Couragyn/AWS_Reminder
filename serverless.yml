@@ -1,0 +1,230 @@
+service: aws-reminder
+
+frameworkVersion: '3'
+useDotenv: true
+
+provider:
+  name: aws
+  runtime: nodejs18.x
+  region: us-east-1
+  stage: ${opt:stage, 'dev'}
+  environment:
+    STAGE: ${self:provider.stage}
+    REMINDERS_TABLE: reminders-${self:provider.stage}
+    DEAD_LETTER_TABLE: reminders-dead-letter-${self:provider.stage}
+    RECIPIENT_EMAIL: ${env:RECIPIENT_EMAIL}
+    SENDER_EMAIL: ${env:SENDER_EMAIL, 'noreply@example.com'}
+    METRICS_NAMESPACE: ${self:service}
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - dynamodb:PutItem
+            - dynamodb:GetItem
+            - dynamodb:UpdateItem
+            - dynamodb:DeleteItem
+            - dynamodb:Query
+            - dynamodb:Scan
+          Resource: 
+            - "arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.REMINDERS_TABLE}"
+            - "arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.REMINDERS_TABLE}/index/*"
+            - "arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.DEAD_LETTER_TABLE}"
+            - "arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.DEAD_LETTER_TABLE}/index/*"
+        - Effect: Allow
+          Action:
+            - ses:SendEmail
+            - ses:SendRawEmail
+          Resource: "*"
+        - Effect: Allow
+          Action:
+            - sqs:SendMessage
+          Resource: "*"
+
+plugins:
+  - serverless-plugin-typescript
+  - serverless-offline
+
+package:
+  individually: true
+  patterns:
+    - '!.git/**'
+    - '!.gitignore'
+    - '!.github/**'
+    - '!README.md'
+    - '!coverage/**'
+    - '!tests/**'
+
+resources:
+  Resources:
+    RemindersTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:provider.environment.REMINDERS_TABLE}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: id
+            AttributeType: S
+          - AttributeName: pk
+            AttributeType: S
+          - AttributeName: scheduledDate
+            AttributeType: N
+          - AttributeName: status
+            AttributeType: S
+        KeySchema:
+          - AttributeName: id
+            KeyType: HASH
+        GlobalSecondaryIndexes:
+          - IndexName: StatusScheduledDateIndex
+            KeySchema:
+              - AttributeName: status
+                KeyType: HASH
+              - AttributeName: scheduledDate
+                KeyType: RANGE
+            Projection:
+              ProjectionType: ALL
+          - IndexName: AllRemindersIndex
+            KeySchema:
+              - AttributeName: pk
+                KeyType: HASH
+              - AttributeName: scheduledDate
+                KeyType: RANGE
+            Projection:
+              ProjectionType: ALL
+        PointInTimeRecoverySpecification:
+          PointInTimeRecoveryEnabled: true
+        TimeToLiveSpecification:
+          Enabled: true
+          AttributeName: ttl
+
+    DeadLetterTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:provider.environment.DEAD_LETTER_TABLE}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: id
+            AttributeType: S
+          - AttributeName: pk
+            AttributeType: S
+          - AttributeName: originalReminderId
+            AttributeType: S
+          - AttributeName: failedAt
+            AttributeType: N
+        KeySchema:
+          - AttributeName: id
+            KeyType: HASH
+        GlobalSecondaryIndexes:
+          - IndexName: OriginalReminderIdIndex
+            KeySchema:
+              - AttributeName: originalReminderId
+                KeyType: HASH
+            Projection:
+              ProjectionType: ALL
+          - IndexName: FailedAtIndex
+            KeySchema:
+              - AttributeName: pk
+                KeyType: HASH
+              - AttributeName: failedAt
+                KeyType: RANGE
+            Projection:
+              ProjectionType: ALL
+        TimeToLiveSpecification:
+          Enabled: true
+          AttributeName: ttl
+
+    ProcessRemindersDLQ:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:service}-${self:provider.stage}-dlq
+        MessageRetentionPeriod: 1209600
+
+    ProcessRemindersErrorAlarm:
+      Type: AWS::CloudWatch::Alarm
+      Properties:
+        AlarmName: ${self:service}-${self:provider.stage}-process-reminders-errors
+        AlarmDescription: Alert when processReminders function fails
+        MetricName: Errors
+        Namespace: AWS/Lambda
+        Statistic: Sum
+        Period: 60
+        EvaluationPeriods: 1
+        Threshold: 1
+        ComparisonOperator: GreaterThanOrEqualToThreshold
+        Dimensions:
+          - Name: FunctionName
+            Value: ${self:service}-${self:provider.stage}-processReminders
+
+    EmailFailureAlarm:
+      Type: AWS::CloudWatch::Alarm
+      Properties:
+        AlarmName: ${self:service}-${self:provider.stage}-email-failures
+        AlarmDescription: Alert when email sending fails
+        MetricName: EmailSendFailure
+        Namespace: ${self:service}
+        Statistic: Sum
+        Period: 300
+        EvaluationPeriods: 1
+        Threshold: 5
+        ComparisonOperator: GreaterThanOrEqualToThreshold
+
+functions:
+  createReminder:
+    handler: src/handlers/createReminder.handler
+    events:
+      - http:
+          path: reminders
+          method: POST
+          cors: true
+
+  deleteReminder:
+    handler: src/handlers/deleteReminder.handler
+    events:
+      - http:
+          path: reminders/{id}
+          method: DELETE
+          cors: true
+          request:
+            parameters:
+              paths:
+                id: true
+
+  listReminders:
+    handler: src/handlers/listReminders.handler
+    events:
+      - http:
+          path: reminders
+          method: GET
+          cors: true
+
+  updateReminder:
+    handler: src/handlers/updateReminder.handler
+    events:
+      - http:
+          path: reminders/{id}
+          method: PATCH
+          cors: true
+          request:
+            parameters:
+              paths:
+                id: true
+
+  processReminders:
+    handler: src/handlers/processReminders.handler
+    timeout: 60
+    events:
+      - schedule:
+          rate: rate(1 minute)
+          description: Process due reminders and send emails
+          enabled: true
+    onError:
+      Fn::GetAtt: [ProcessRemindersDLQ, Arn]
+
+  cleanupReminders:
+    handler: src/handlers/cleanupReminders.handler
+    timeout: 60
+    events:
+      - schedule:
+          rate: rate(5 minutes)
+          description: Cleanup of past reminders soon after their scheduled time
+          enabled: true
